@@ -43,12 +43,17 @@ export default class ActivityWatchPlugin extends Plugin {
 	bucket_id: string
 	sleeptime = 5  // loop cycle time
 	statusBarItemEl: HTMLElement
+	healthy: Nullable<boolean> = null
+	statusDetail: Nullable<string> = null
+	generation = 0
 
 	async init() {
 		this.statusBarItemEl.setText('ActivityWatch initializing...');
 		const port = this.settings.devServer ? 5666 : 5600
 		this.bucket_id = `${this.watcher_name}_${this.hostname}`
 		this.endpoint_url = `http://127.0.0.1:${port}/api/0/`
+		this.healthy = null
+		this.statusDetail = null
 
 		if (this.settings.devServer) {
 			console.log(`sleeptime is ${this.sleeptime}` + (this.sleeptime <= 0 ? ", skipping any timed heartbeats" : ""))
@@ -58,8 +63,50 @@ export default class ActivityWatchPlugin extends Plugin {
 			console.log(`endpoint_url is ${this.endpoint_url}`)
 		}
 
-		await this.createBucket(this.bucket_id, "app.editor.activity")
-		this.statusBarItemEl.setText('ActivityWatch active');
+		await this.report()
+	}
+
+	/**
+	 * Runs a send against the backend and reflects the outcome in the status bar,
+	 * (re)creating the bucket first if we do not have one yet.
+	 *
+	 * Never rejects. Heartbeats are fired from a timer and file events from vault
+	 * callbacks, so a rejection escaping here is an unhandled rejection nobody
+	 * ever sees: the watcher goes quiet while the status bar still claims to be
+	 * active. Failure is also entirely routine - aw-server may not be up yet when
+	 * Obsidian launches, or may be restarting - so it must leave the plugin able
+	 * to recover on the next cycle rather than tearing it down.
+	 */
+	private async report(send?: () => Promise<void>) {
+		// Only the most recently started report may write the status. Reports are
+		// fired from a timer and from vault events without waiting for each other,
+		// so a slow failing request can otherwise settle after a newer successful
+		// one and leave a stale verdict on screen - including against the previous
+		// endpoint after init() switched servers.
+		const seq = ++this.generation
+		try {
+			if (this.healthy !== true) {
+				await this.createBucket(this.bucket_id, "app.editor.activity")
+			}
+			if (send) await send()
+			if (seq === this.generation) this.setStatus(true)
+		} catch (e) {
+			if (seq === this.generation) this.setStatus(false, e)
+		}
+	}
+
+	private setStatus(healthy: boolean, error?: unknown) {
+		const detail = healthy
+			? `Reporting to ${this.endpoint_url}`
+			: `Cannot reach ActivityWatch at ${this.endpoint_url} - no activity is being recorded. Last error: ${error}`
+		// Dedupe on the rendered text rather than on `healthy` alone: an outage
+		// whose cause changes must still refresh the tooltip, or it would go on
+		// naming the first error for as long as the outage lasts.
+		if (this.healthy === healthy && this.statusDetail === detail) return
+		this.healthy = healthy
+		this.statusDetail = detail
+		this.statusBarItemEl.setText(healthy ? 'ActivityWatch active' : 'ActivityWatch unreachable');
+		this.statusBarItemEl.setAttr('aria-label', detail)
 	}
 
 	async post(endpoint: string, data: object) {
@@ -67,7 +114,12 @@ export default class ActivityWatchPlugin extends Plugin {
 		try {
 			await request(r)
 		} catch (e) {
-			console.log(`Request to URL [${r.url}] using [${r.method}], Header [${r.headers}], Body [${r.body}] failed!`)
+			// Only the first failure of an outage. Heartbeats retry every sleeptime
+			// seconds indefinitely, so logging every failure buries the console in
+			// thousands of identical lines while aw-server is simply not running.
+			if (this.healthy !== false) {
+				console.log(`Request to URL [${r.url}] using [${r.method}], Header [${r.headers}], Body [${r.body}] failed!`)
+			}
 			throw e
 		}
 	}
@@ -131,13 +183,13 @@ export default class ActivityWatchPlugin extends Plugin {
 		await this.init()
 
 		this.registerEvent(this.app.vault.on('rename', (file, oldPath) =>
-			this.sendFileRenameEvent(file, oldPath)
+			this.report(() => this.sendFileRenameEvent(file, oldPath))
 		))
 
-		this.registerEvent(this.app.vault.on('delete', this.sendFileDeleteEvent))
+		this.registerEvent(this.app.vault.on('delete', f => this.report(() => this.sendFileDeleteEvent(f))))
 
 		this.app.workspace.onLayoutReady(() => {
-				this.registerEvent(this.app.vault.on('create', f => this.sendFileCreateEvent(f)))
+				this.registerEvent(this.app.vault.on('create', f => this.report(() => this.sendFileCreateEvent(f))))
 			}
 		)
 
@@ -145,7 +197,7 @@ export default class ActivityWatchPlugin extends Plugin {
 
 		if (this.sleeptime > 0) {
 			this.registerInterval(window.setInterval(() => {
-				this.sendFileHeartbeatEvent(this.app.workspace.getActiveFile())
+				this.report(() => this.sendFileHeartbeatEvent(this.app.workspace.getActiveFile()))
 			}, this.sleeptime * 1000));
 		}
 	}

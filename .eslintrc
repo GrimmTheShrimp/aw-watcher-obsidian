@@ -13,6 +13,13 @@
     "parserOptions": {
         "sourceType": "module"
     },
+    "overrides": [
+      {
+        "files": ["test/**/*.js"],
+        "parserOptions": { "sourceType": "commonjs" },
+        "rules": { "@typescript-eslint/no-var-requires": "off" }
+      }
+    ],
     "rules": {
       "no-unused-vars": "off",
       "@typescript-eslint/no-unused-vars": ["error", { "args": "none" }],
